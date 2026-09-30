@@ -1,5 +1,3 @@
-// The forward pass. No device code here, only launches, so this is a .cpp.
-//
 // Block order follows GPT2Block.forward: two residual branches, each one
 // LayerNorm, a sub-layer and an add back into the stream. Getting the order
 // wrong produces a model that runs, converges on nothing and matches no
