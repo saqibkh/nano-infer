@@ -1,0 +1,98 @@
+name: CUDA tests (simulated H100)
+
+# Optional check. The hosted runners have no GPU, so the parity tests normally
+# cannot run in CI. This job generates the reference data and checkpoint on CPU,
+# builds nano-infer, and runs the tests on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). It is a functional simulator
+# with no timing model, so it complements real-GPU testing and does not replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "tools/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Cache Hugging Face model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-gpt2-v1
+
+      - name: Install Python tooling (CPU torch)
+        run: |
+          python3 -m venv "$HOME/venv"
+          "$HOME/venv/bin/pip" install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+          "$HOME/venv/bin/pip" install --quiet -r requirements.txt
+
+      - name: Generate reference data and checkpoint (CPU)
+        run: |
+          "$HOME/venv/bin/python" tools/dump_reference.py --model gpt2 --out tests/data --dump-weights
+          mkdir -p weights
+          "$HOME/venv/bin/python" tools/export_gpt2.py --model gpt2 --out weights/gpt2-124m-f32.bin
+
+      # The simulator runs PTX only (90-virtual) and needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -B build -S . -GNinja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+                -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+                -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+                -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3
+
+      - name: Run tests on the simulated H100
+        run: |
+          set +e
+          vgpu run --counters ctest --test-dir build -V --no-tests=error \
+            > ctest.out 2> ctest.err
+          rc=$?
+          set -e
+          cat ctest.out
+          echo "::group::stderr"; cat ctest.err; echo "::endgroup::"
+          [ "$rc" -eq 0 ] || { echo "ctest exited $rc"; exit 1; }
+          if grep -q -E 'VirtualGPU error|no CUDA-capable device|\*\*\*Skipped|Not Run|SKIP ' ctest.out ctest.err; then
+            echo "A test skipped or the device was unavailable"; exit 1
+          fi
+          grep -q '100% tests passed, 0 tests failed out of 8' ctest.out
+          # Every kernel must show a launch line from the simulated device.
+          for k in layernorm_kernel gelu_kernel embedding_kernel residual_kernel \
+                   gemm_kernel gemm_bt_kernel scores_kernel softmax_kernel context_kernel; do
+            grep -q "\[vgpu\]\[counters\].*${k}" ctest.out || { echo "no launch of $k"; exit 1; }
+          done
